@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import {
   ArrowDownWideNarrow,
   CalendarDays,
@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { Badge, Button, InlineAlert, Input, ScrollArea, StatusDot } from '../common';
 import { DashboardPanelHeader, DashboardStateBlock } from '../dashboard';
-import { StockBar } from '../history';
+import { DailyHistoryPanel } from '../history';
 import type { StockBarItem, TaskInfo } from '../../types/analysis';
 import { getSentimentColor } from '../../types/analysis';
 import { buildDecisionActionLabelMap, getDecisionActionLabel } from '../../utils/decisionAction';
@@ -24,6 +24,7 @@ import { areAssetAwareCodesEquivalent, toAssetAwareCodeKey, type AssetAwareAsset
 import { truncateStockName } from '../../utils/stockName';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
 import type { UiTextKey, UiTextParams } from '../../i18n/uiText';
+import { isWatchlistRowPendingAnalysis } from './watchlistRowState';
 
 export type HomeWorkspaceTab = 'watchlist' | 'today' | 'history';
 export type WatchlistAnalyzeMode = 'all' | 'pending';
@@ -51,6 +52,30 @@ interface BatchStatus {
   message: string;
 }
 
+type WatchlistSignalTone = 'success' | 'warning' | 'danger' | 'info' | 'neutral';
+
+interface WatchlistSignal {
+  label: string;
+  value: string;
+  tone: WatchlistSignalTone;
+  pulse?: boolean;
+}
+
+interface WatchlistRowSignals {
+  change: WatchlistSignal;
+  state: WatchlistSignal;
+  nextAction: WatchlistSignal;
+}
+
+function buildSignalDescription(
+  signals: WatchlistSignal[],
+  t: (key: UiTextKey, params?: UiTextParams) => string,
+) {
+  return signals
+    .map((signal) => t('watchlist.signalSummaryItem', { label: signal.label, value: signal.value }))
+    .join(t('watchlist.signalSummarySeparator'));
+}
+
 interface HomeStockWorkspaceProps {
   activeTab: HomeWorkspaceTab;
   onTabChange: (tab: HomeWorkspaceTab) => void;
@@ -68,14 +93,17 @@ interface HomeStockWorkspaceProps {
   isLoadingTodayItems: boolean;
   todayLoadError: boolean;
   watchlistAnalyzedTodayCount: number;
-  historyItems: StockBarItem[];
-  isLoadingHistory: boolean;
   selectedStockCode?: string;
   selectedAssetType?: AssetAwareAssetType | null;
   selectedRecordId?: number;
   onHistoryItemClick: (recordId: number) => void;
-  onDeleteStock?: (stockCode: string) => Promise<void> | void;
-  isDeleting?: boolean;
+  /** issue #1661 OR-COR-278fd558：日期状态寄存在 HomePage，抽屉卸载重开不回跳今天 */
+  dailyHistoryDate?: string;
+  onDailyHistoryDateChange?: (dateKey: string) => void;
+  /** issue #1661 OR-COR-278fd558：各日期滚动位置同样寄存在 HomePage，抽屉重开回到原位置 */
+  dailyHistoryScrollMemory?: { current: Record<string, number> };
+  /** issue #1661 OR-COM-91cc3feb：最近一份大盘复盘入口（替代旧 MARKET 历史行） */
+  marketReviewEntry?: { id: number; name: string; createdAt?: string } | null;
   className?: string;
 }
 
@@ -85,6 +113,72 @@ function getTaskStatusLabel(task: TaskInfo | undefined, t: (key: UiTextKey, para
   if (task.status === 'pending') return t('taskPanel.pending');
   if (task.status === 'cancel_requested') return t('taskPanel.cancelRequested');
   return task.status;
+}
+
+function buildWatchlistRowSignals({
+  row,
+  canOpenDetail,
+  isLatestDetailLoading,
+  isLatestDetailUnavailable,
+  taskLabel,
+  t,
+}: {
+  row: HomeWatchlistRow;
+  canOpenDetail: boolean;
+  isLatestDetailLoading: boolean;
+  isLatestDetailUnavailable: boolean;
+  taskLabel: string;
+  t: (key: UiTextKey, params?: UiTextParams) => string;
+}): WatchlistRowSignals {
+  let change: Omit<WatchlistSignal, 'label'>;
+  let state: Omit<WatchlistSignal, 'label'>;
+  let nextAction: Omit<WatchlistSignal, 'label'>;
+
+  if (isLatestDetailLoading) {
+    change = { value: t('watchlist.changeLoading'), tone: 'info', pulse: true };
+    state = { value: t('watchlist.stateLoading'), tone: 'info', pulse: true };
+    nextAction = { value: t('watchlist.nextWaitStatus'), tone: 'info', pulse: true };
+  } else if (isLatestDetailUnavailable) {
+    change = { value: t('watchlist.changeUnknown'), tone: 'warning' };
+    state = { value: t('watchlist.stateUnknown'), tone: 'warning' };
+    nextAction = { value: t('watchlist.nextRefresh'), tone: 'warning' };
+  } else {
+    if (row.analyzedToday) {
+      change = { value: t('watchlist.changeAnalyzedToday'), tone: 'success' };
+      state = { value: t('watchlist.stateAnalyzed'), tone: 'success' };
+      nextAction = {
+        value: canOpenDetail ? t('watchlist.nextOpenLatest') : t('watchlist.nextRefresh'),
+        tone: canOpenDetail ? 'success' : 'warning',
+      };
+    } else if (row.latestItem) {
+      change = { value: t('watchlist.changeHasLatest'), tone: 'info' };
+      state = { value: t('watchlist.statePending'), tone: 'warning' };
+      nextAction = { value: t('watchlist.nextAnalyze'), tone: 'warning' };
+    } else {
+      change = { value: t('watchlist.changeNoReport'), tone: 'neutral' };
+      state = { value: t('watchlist.statePending'), tone: 'warning' };
+      nextAction = { value: t('watchlist.nextAnalyze'), tone: 'warning' };
+    }
+  }
+
+  if (row.activeTask) {
+    state = {
+      value: t('watchlist.stateTask', { status: taskLabel }),
+      tone: row.activeTask.status === 'processing' ? 'info' : 'neutral',
+      pulse: row.activeTask.status === 'processing',
+    };
+    nextAction = {
+      value: t('watchlist.nextWaitTask'),
+      tone: row.activeTask.status === 'processing' ? 'info' : 'neutral',
+      pulse: row.activeTask.status === 'processing',
+    };
+  }
+
+  return {
+    change: { label: t('watchlist.change'), ...change },
+    state: { label: t('watchlist.state'), ...state },
+    nextAction: { label: t('watchlist.nextAction'), ...nextAction },
+  };
 }
 
 function rowHasSelectedIdentity(
@@ -135,6 +229,18 @@ const ScoreBadge: React.FC<{ item?: StockBarItem }> = ({ item }) => {
   );
 };
 
+const WatchlistSignalCell: React.FC<{ signal: WatchlistSignal }> = ({ signal }) => (
+  <span className="min-w-0 rounded-lg border border-subtle bg-base/35 px-2 py-1.5">
+    <span className="block text-[10px] font-medium text-muted-text">
+      {signal.label}
+    </span>
+    <span className="mt-1 flex min-w-0 items-start gap-1.5 text-[11px] font-medium text-secondary-text">
+      <StatusDot tone={signal.tone} pulse={signal.pulse} className="h-1.5 w-1.5" />
+      <span className="min-w-0 whitespace-normal break-words leading-snug">{signal.value}</span>
+    </span>
+  </span>
+);
+
 const WatchlistRowItem: React.FC<{
   row: HomeWatchlistRow;
   onRemove: (code: string) => Promise<void>;
@@ -143,12 +249,22 @@ const WatchlistRowItem: React.FC<{
   selected: boolean;
 }> = ({ row, onRemove, onOpenDetail, disabled, selected }) => {
   const { t } = useUiLanguage();
+  const signalDescriptionId = useId();
   const taskLabel = getTaskStatusLabel(row.activeTask, t);
   const isLatestDetailLoading = Boolean(row.isTodayStatusLoading);
   const isLatestDetailUnavailable = !isLatestDetailLoading && Boolean(row.isTodayStatusUnknown);
   const item = isLatestDetailLoading || isLatestDetailUnavailable ? undefined : row.latestItem;
   const stockName = row.latestItem?.stockName || row.code;
   const canOpenDetail = typeof item?.id === 'number';
+  const signals = buildWatchlistRowSignals({
+    row,
+    canOpenDetail,
+    isLatestDetailLoading,
+    isLatestDetailUnavailable,
+    taskLabel,
+    t,
+  });
+  const signalDescription = buildSignalDescription([signals.change, signals.state, signals.nextAction], t);
 
   const handleOpenDetail = () => {
     onOpenDetail(row);
@@ -173,9 +289,13 @@ const WatchlistRowItem: React.FC<{
             : isLatestDetailUnavailable
               ? t('watchlist.latestDetailUnavailableAria', { code: row.code })
             : t('watchlist.noLatestDetailAria', { code: row.code })}
+        aria-describedby={signalDescriptionId}
         className="grid min-w-0 cursor-pointer gap-2 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan/30"
         onClick={handleOpenDetail}
       >
+        <span id={signalDescriptionId} className="sr-only">
+          {signalDescription}
+        </span>
         <div className="min-w-0">
           <div className="flex min-w-0 items-center gap-2">
             <span className="truncate text-sm font-semibold text-foreground">
@@ -208,8 +328,13 @@ const WatchlistRowItem: React.FC<{
                   ? t('watchlist.latestDetailLoadingCta')
                   : isLatestDetailUnavailable
                     ? t('watchlist.latestDetailUnavailableCta')
-                    : t('watchlist.noLatestDetailCta')}
+                  : t('watchlist.noLatestDetailCta')}
             </span>
+          </div>
+          <div className="mt-2 grid min-w-0 grid-cols-1 gap-1.5">
+            <WatchlistSignalCell signal={signals.change} />
+            <WatchlistSignalCell signal={signals.state} />
+            <WatchlistSignalCell signal={signals.nextAction} />
           </div>
           {row.activeTask ? (
             <div className="flex min-w-0 items-center gap-2 text-[11px] text-muted-text">
@@ -280,14 +405,14 @@ export const HomeStockWorkspace: React.FC<HomeStockWorkspaceProps> = ({
   isLoadingTodayItems,
   todayLoadError,
   watchlistAnalyzedTodayCount,
-  historyItems,
-  isLoadingHistory,
   selectedStockCode,
   selectedAssetType,
   selectedRecordId,
   onHistoryItemClick,
-  onDeleteStock,
-  isDeleting = false,
+  dailyHistoryDate,
+  onDailyHistoryDateChange,
+  dailyHistoryScrollMemory,
+  marketReviewEntry = null,
   className = '',
 }) => {
   const { t } = useUiLanguage();
@@ -298,9 +423,7 @@ export const HomeStockWorkspace: React.FC<HomeStockWorkspaceProps> = ({
   // notice code ``000016.SH`` classified with the stock row's asset type folds
   // to stock ``000016`` and attaches to the wrong row).
   const [workspaceNotice, setWorkspaceNotice] = useState<{ code: string; assetType: AssetAwareAssetType } | null>(null);
-  const pendingWatchlistCount = watchlistRows
-    .filter((row) => !row.analyzedToday && !row.isTodayStatusLoading && !row.isTodayStatusUnknown)
-    .length;
+  const pendingWatchlistCount = watchlistRows.filter(isWatchlistRowPendingAnalysis).length;
   const isTodayStatusUnavailable = watchlistRows.some((row) => row.isTodayStatusLoading || row.isTodayStatusUnknown);
   const topTodayItem = todayItems[0];
   const tabs: Array<{ key: HomeWorkspaceTab; label: string }> = [
@@ -385,14 +508,18 @@ export const HomeStockWorkspace: React.FC<HomeStockWorkspaceProps> = ({
         className={`home-stock-scroll-shell flex min-h-0 flex-1 flex-col gap-2 ${className}`}
       >
         {renderTabs}
-        <StockBar
-          items={historyItems}
-          isLoading={isLoadingHistory}
-          selectedStockCode={selectedStockCode}
+        {/*
+          issue #1661（G1a 方案一）：历史区 = 日期选择器 + 当日每股最新结果轻量列表 +
+          行内下钻。只读视图（不复用「删除该股票全部历史」操作），选中高亮与完整报告
+          下钻复用既有选中/报告加载链路。
+        */}
+        <DailyHistoryPanel
           selectedRecordId={selectedRecordId}
-          onItemClick={onHistoryItemClick}
-          onDeleteStock={onDeleteStock}
-          isDeleting={isDeleting}
+          onSelectRecord={onHistoryItemClick}
+          dateKey={dailyHistoryDate}
+          onDateKeyChange={onDailyHistoryDateChange}
+          scrollMemory={dailyHistoryScrollMemory}
+          marketReviewEntry={marketReviewEntry}
           className="flex-1"
         />
       </div>
