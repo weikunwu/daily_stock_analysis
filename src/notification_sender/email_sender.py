@@ -115,7 +115,7 @@ class EmailSender:
     
     def _connect_resend_smtp(self, timeout_seconds: Optional[float] = None) -> smtplib.SMTP:
         """Connect to the Resend SMTP relay (SSL, port 465) and login with the API key."""
-        logger.info(f"使用 Resend SMTP 中继: {RESEND_SMTP_HOST}:{RESEND_SMTP_PORT}")
+        logger.info(f"Using Resend SMTP relay: {RESEND_SMTP_HOST}:{RESEND_SMTP_PORT}")
         server = smtplib.SMTP_SSL(RESEND_SMTP_HOST, RESEND_SMTP_PORT, timeout=timeout_seconds or 30)
         server.login(RESEND_SMTP_USER, self._email_config['api_key'])
         return server
@@ -140,7 +140,7 @@ class EmailSender:
             是否发送成功
         """
         if not self._is_email_configured():
-            logger.warning("邮件配置不完整（EMAIL_SENDER + RESEND_API_KEY），跳过推送")
+            logger.warning("Email configuration incomplete (EMAIL_SENDER + RESEND_API_KEY), skipping notification")
             return False
         
         sender = self._email_config['sender']
@@ -174,17 +174,17 @@ class EmailSender:
             server = self._connect_resend_smtp(timeout_seconds)
             server.send_message(msg)
             
-            logger.info(f"邮件发送成功（Resend），收件人: {receivers}")
+            logger.info(f"Email sent successfully via Resend, recipients: {receivers}")
             return True
             
         except smtplib.SMTPAuthenticationError:
-            logger.error("邮件发送失败：Resend API Key（RESEND_API_KEY）认证错误，请检查 Key 是否正确")
+            logger.error("Email send failed: Resend API key (RESEND_API_KEY) authentication error, please verify the key")
             return False
         except smtplib.SMTPConnectError as e:
-            logger.error(f"邮件发送失败：无法连接 Resend SMTP 中继（{RESEND_SMTP_HOST}）- {e}")
+            logger.error(f"Email send failed: unable to connect to Resend SMTP relay ({RESEND_SMTP_HOST}) - {e}")
             return False
         except Exception as e:
-            logger.error(f"发送邮件失败: {e}")
+            logger.error(f"Failed to send email: {e}")
             return False
         finally:
             self._close_server(server)
@@ -222,10 +222,10 @@ class EmailSender:
 
             server = self._connect_resend_smtp()
             server.send_message(msg)
-            logger.info("邮件（内联图片，Resend）发送成功，收件人: %s", receivers)
+            logger.info("Email (inline image, Resend) sent successfully, recipients: %s", receivers)
             return True
         except Exception as e:
-            logger.error("邮件（内联图片，Resend）发送失败: %s", e)
+            logger.error("Email (inline image, Resend) send failed: %s", e)
             return False
         finally:
             self._close_server(server)

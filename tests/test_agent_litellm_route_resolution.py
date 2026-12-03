@@ -6,9 +6,6 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from src.agent.llm_adapter import LLMToolAdapter
 from src.agent.litellm_route_resolution import resolve_agent_litellm_route
@@ -176,14 +173,14 @@ def test_agent_resolver_preserves_direct_model_without_preflight_credentials() -
         _config(
             agent_litellm_model="gpt-4o-mini",
             litellm_model="gemini/gemini-2.5-flash",
-            litellm_fallback_models=["anthropic/claude-3-5-sonnet-20241022"],
+            litellm_fallback_models=["anthropic/claude-sonnet-4-6"],
         )
     )
 
     assert resolution.available
     assert resolution.models_to_try == [
         "openai/gpt-4o-mini",
-        "anthropic/claude-3-5-sonnet-20241022",
+        "anthropic/claude-sonnet-4-6",
     ]
 
 

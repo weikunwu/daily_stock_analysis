@@ -1,14 +1,47 @@
 import type React from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { createMemoryRouter, RouterProvider, Outlet } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { resolveWebBuildInfo } from '../../utils/constants';
-import type { SetupStatusResponse } from '../../types/systemConfig';
-import { DesktopUpdateIndicator } from '../../components/layout/DesktopUpdateIndicator';
+import { formatWebBuildTime, resolveWebBuildInfo } from '../../utils/constants';
+import { UiLanguageProvider } from '../../contexts/UiLanguageContext';
+import { UI_LANGUAGE_STORAGE_KEY } from '../../utils/uiLanguage';
 import { resetSharedDesktopUpdateState } from '../../desktop/updateStore';
+import type { SetupStatusResponse } from '../../types/systemConfig';
+import { createParsedApiError, type ParsedApiError } from '../../api/error';
 import SettingsPage from '../SettingsPage';
+import { DesktopUpdateIndicator } from '../../components/layout/DesktopUpdateIndicator';
+
+function renderSettingsPage(initialEntries: string[] = ['/settings']) {
+  const router = createMemoryRouter(
+    [
+      { path: '/settings', element: <SettingsPage /> },
+      // The in-app "leaving /settings" target — kept minimal so the data
+      // router has somewhere to navigate to on `proceed()` without mounting
+      // the heavy lazy ChatPage. Marked with a testid so in-app navigation
+      // tests can assert the destination actually rendered.
+      { path: '/chat', element: <div data-testid="chat-page-stub" /> },
+      // Stub for non-existent path so unknown-destination navigations don't
+      // throw.
+      { path: '*', element: <div data-testid="not-found-stub" /> },
+    ],
+    { initialEntries },
+  );
+  const utils = render(<RouterProvider router={router} />);
+  // Trigger an in-router state refresh so memoised route element re-renders
+  // after the mocked hook return value changes between iterations (the data
+  // router keeps the <SettingsPage /> element reference stable across
+  // rerenders, so React.memo would otherwise bail and the new mock return
+  // value would not be re-read).
+  const rerenderSettingsPage = () => {
+    act(() => {
+      router.revalidate();
+    });
+  };
+  return { ...utils, router, rerender: rerenderSettingsPage, rerenderSettingsPage };
+}
 
 const {
+  editorTestMode,
   analyzeAsync,
   exportEnv,
   getSchedulerStatus,
@@ -39,6 +72,7 @@ const {
   useSystemConfigMock,
   webBuildInfoMock,
 } = vi.hoisted(() => ({
+  editorTestMode: { real: false },
   analyzeAsync: vi.fn(),
   exportEnv: vi.fn(),
   getSchedulerStatus: vi.fn(),
@@ -121,24 +155,46 @@ vi.mock('../../utils/constants', async () => {
   };
 });
 
-vi.mock('../../components/settings', () => ({
+vi.mock('../../components/settings', async () => {
+  const { LLMChannelEditor: RealLLMChannelEditor } = await vi.importActual<typeof import('../../components/settings/LLMChannelEditor')>('../../components/settings/LLMChannelEditor');
+  return ({
   AuthSettingsCard: () => <div>认证与登录保护</div>,
   ChangePasswordCard: () => <div>修改密码</div>,
-  IntelligentImport: ({ onMerged }: { onMerged: (value: string) => void }) => (
-    <button type="button" onClick={() => onMerged('SZ000001,SZ000002')}>
-      merge stock list
-    </button>
+  IntelligentImport: ({
+    onMerged,
+  }: {
+    onMerged: (value: string, options?: { committed?: boolean }) => void;
+  }) => (
+    <div>
+      <button type="button" onClick={() => onMerged('SZ000001,SZ000002')}>
+        merge stock list
+      </button>
+      <button type="button" onClick={() => onMerged('SZ000001,SZ000002', { committed: false })}>
+        merge stock list conflict
+      </button>
+    </div>
   ),
   LLMChannelEditor: ({
     items,
     onSaved,
     onDraftItemsChange,
+    onDirtyChange,
+    ...rest
   }: {
     items: Array<{ key: string; value: string }>;
     onSaved: (items: Array<{ key: string; value: string }>) => void;
     onDraftItemsChange?: (items: Array<{ key: string; value: string }>) => void;
-  }) => (
+    onDirtyChange?: (dirty: boolean) => void;
+    onSavingChange?: (saving: boolean) => void;
+    configVersion: string;
+    maskToken: string;
+    draftResetToken: number;
+  }) => editorTestMode.real ? (
+    <RealLLMChannelEditor items={items} onSaved={onSaved} onDraftItemsChange={onDraftItemsChange} onDirtyChange={onDirtyChange} {...rest} />
+  ) : (
     <div>
+      <button onClick={() => onDirtyChange?.(true)}>edit incomplete llm draft</button>
+      <button onClick={() => onDirtyChange?.(false)}>restore llm draft</button>
       <div data-testid="llm-channel-editor-items">{items.map((item) => item.key).join(',')}</div>
       <button
         type="button"
@@ -167,20 +223,15 @@ vi.mock('../../components/settings', () => ({
   AgentBackendStatusPanel: ({
     items,
     selectedBackend,
-    agentArch,
-    onUseSingleAgent,
   }: {
     items: Array<{ key: string; value: string }>;
     selectedBackend: string;
-    agentArch: string;
-    onUseSingleAgent: () => void;
   }) => (
     <div data-testid="agent-backend-status-panel-mock">
       <span data-testid="agent-backend-status-items">
         {items.map((item) => `${item.key}=${item.value}`).join('|')}
       </span>
-      <span>{selectedBackend}:{agentArch}</span>
-      <button type="button" onClick={onUseSingleAgent}>切换为单 Agent</button>
+      <span>{selectedBackend}</span>
     </div>
   ),
   NotificationTestPanel: ({ items }: { items: Array<{ key: string; value: string }> }) => (
@@ -249,6 +300,7 @@ vi.mock('../../components/settings', () => ({
       data-issues={issues.map((issue) => issue.code).join(',')}
     >
       <div>{item.key}</div>
+      <textarea id={`setting-${item.key}`} readOnly />
       {item.schema?.description ? <p>{item.schema.description}</p> : null}
       {item.schema?.options?.map((option) => {
         const label = typeof option === 'string' ? option : option.label;
@@ -290,7 +342,8 @@ vi.mock('../../components/settings', () => ({
       {children}
     </section>
   ),
-}));
+});
+});
 
 function createDesktopRuntime(overrides: Record<string, unknown> = {}) {
   return {
@@ -324,9 +377,9 @@ type ConfigState = {
   clearToast: typeof clearToast;
   isLoading: boolean;
   isSaving: boolean;
-  loadError: null;
-  saveError: null;
-  retryAction: null;
+  loadError: ParsedApiError | null;
+  saveError: ParsedApiError | null;
+  retryAction: 'load' | 'save' | null;
   load: typeof load;
   retry: ReturnType<typeof vi.fn>;
   save: typeof save;
@@ -508,23 +561,16 @@ function createDeferred<T>() {
   return { promise, resolve, reject };
 }
 
-function renderSettingsPage(route = '/settings') {
-  return render(
-    <MemoryRouter initialEntries={[route]}>
-      <SettingsPage />
-    </MemoryRouter>,
-  );
-}
 
-function renderDesktopUpdateEntries(route = '/settings') {
-  return render(
-    <MemoryRouter initialEntries={[route]}>
-      <>
-        <DesktopUpdateIndicator />
-        <SettingsPage />
-      </>
-    </MemoryRouter>,
-  );
+function renderDesktopUpdateEntries(lateMount = false) {
+  const router = createMemoryRouter([{
+    element: <><DesktopUpdateIndicator /><Outlet /></>,
+    children: [
+      { path: '/header', element: null },
+      { path: '/settings', element: <SettingsPage /> },
+    ],
+  }], { initialEntries: [lateMount ? '/header' : '/settings'] });
+  return { ...render(<RouterProvider router={router} />), router };
 }
 
 function hangDesktopUpdateCheck() {
@@ -545,6 +591,7 @@ function hangDesktopUpdateCheck() {
 
 describe('SettingsPage', () => {
   beforeEach(() => {
+    editorTestMode.real = false;
     vi.restoreAllMocks();
     vi.clearAllMocks();
     Object.assign(webBuildInfoMock, {
@@ -655,10 +702,15 @@ describe('SettingsPage', () => {
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock');
     vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(mockedAnchorClick);
+    // jsdom does not implement `scrollIntoView` (scrolls would throw); stub it up front
+    // for every test, and let the scroll assertions read this shared stub.
+    HTMLElement.prototype.scrollIntoView = vi.fn();
     resetSharedDesktopUpdateState();
   });
 
   afterEach(() => {
+    window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+    document.documentElement.lang = '';
     resetSharedDesktopUpdateState();
   });
 
@@ -690,9 +742,21 @@ describe('SettingsPage', () => {
     expect(setActiveCategory).toHaveBeenNthCalledWith(3, 'notification');
   });
 
+  it('scrolls to and focuses the stock list field when the setup guide watchlist action is used', async () => {
+    const scrollIntoView = HTMLElement.prototype.scrollIntoView;
+    useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'base' }));
+
+    renderSettingsPage();
+
+    expect(await screen.findByTestId('first-run-setup-card')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '维护自选股' }));
+
+    expect(scrollIntoView).toHaveBeenCalled();
+    expect(document.activeElement).toBe(document.getElementById('setting-STOCK_LIST'));
+  });
+
   it('applies category from the search string and scrolls to desktop version info', async () => {
-    const scrollIntoView = vi.fn();
-    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    const scrollIntoView = HTMLElement.prototype.scrollIntoView;
     (window as { dsaDesktop?: unknown }).dsaDesktop = {
       version: '3.12.0',
       getUpdateState: desktopGetUpdateState,
@@ -702,7 +766,7 @@ describe('SettingsPage', () => {
       onUpdateStateChange: desktopOnUpdateStateChange,
     };
 
-    renderSettingsPage('/settings?category=system#desktop-version-info');
+    renderSettingsPage(['/settings?category=system#desktop-version-info']);
 
     await waitFor(() => expect(setActiveCategory).toHaveBeenCalledWith('system'));
     expect(await screen.findByText('桌面端更新')).toBeInTheDocument();
@@ -1117,7 +1181,7 @@ describe('SettingsPage', () => {
     expect(settingsPanelErrorBoundary).toHaveBeenCalledWith('Agent 设置');
   });
 
-  it('integrates one Agent backend selector and keeps Codex limits editable as unsaved draft actions', () => {
+  it('keeps retired settings visible for correction without an architecture workaround', () => {
     const configState = buildSystemConfigState();
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
       activeCategory: 'agent',
@@ -1147,14 +1211,13 @@ describe('SettingsPage', () => {
     expect(screen.getByTestId('settings-field-AGENT_MAX_STEPS')).toHaveAttribute('data-disabled', 'false');
     expect(screen.getByTestId('settings-field-AGENT_ARCH')).toHaveAttribute(
       'data-issues',
-      'unsupported_agent_arch',
+      '',
     );
     expect(screen.getByTestId('agent-backend-status-items')).toHaveTextContent(
       'AGENT_BACKEND=codex_app_server|AGENT_ARCH=multi',
     );
 
-    fireEvent.click(screen.getByRole('button', { name: '切换为单 Agent' }));
-    expect(setDraftValue).toHaveBeenCalledWith('AGENT_ARCH', 'single');
+    expect(screen.queryByRole('button', { name: '切换为单 Agent' })).not.toBeInTheDocument();
     expect(save).not.toHaveBeenCalled();
   });
 
@@ -1565,8 +1628,7 @@ describe('SettingsPage', () => {
       },
     }));
 
-    const { rerender } = renderSettingsPage();
-
+    const { rerenderSettingsPage } = renderSettingsPage();
     expect(await screen.findByRole('heading', { name: '首次启动配置检查' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '选股' })).toBeInTheDocument();
 
@@ -1577,12 +1639,7 @@ describe('SettingsPage', () => {
         base: baseItems,
       },
     }));
-    rerender(
-      <MemoryRouter initialEntries={['/settings']}>
-        <SettingsPage />
-      </MemoryRouter>,
-    );
-
+    rerenderSettingsPage();
     expect(screen.queryByRole('heading', { name: '首次启动配置检查' })).not.toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: '选股' })).not.toBeInTheDocument();
 
@@ -1593,12 +1650,7 @@ describe('SettingsPage', () => {
         base: baseItems,
       },
     }));
-    rerender(
-      <MemoryRouter initialEntries={['/settings']}>
-        <SettingsPage />
-      </MemoryRouter>,
-    );
-
+    rerenderSettingsPage();
     expect(screen.queryByRole('heading', { name: '选股' })).not.toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: '首次启动配置检查' })).not.toBeInTheDocument();
   });
@@ -1904,7 +1956,7 @@ describe('SettingsPage', () => {
     renderSettingsPage();
 
     const enabledCheckbox = await screen.findByTestId('scheduler-enabled-checkbox');
-    expect(enabledCheckbox).toBeChecked();
+    await waitFor(() => expect(enabledCheckbox).toBeChecked());
 
     fireEvent.click(enabledCheckbox);
 
@@ -2041,7 +2093,7 @@ describe('SettingsPage', () => {
     expect(saveButton).toBeDisabled();
 
     const enabledCheckbox = await screen.findByTestId('scheduler-enabled-checkbox');
-    expect(enabledCheckbox).toBeChecked();
+    await waitFor(() => expect(enabledCheckbox).toBeChecked());
     fireEvent.click(enabledCheckbox);
 
     await waitFor(() => expect(enabledCheckbox).not.toBeChecked());
@@ -2050,6 +2102,159 @@ describe('SettingsPage', () => {
 
     fireEvent.click(saveButton);
     await waitFor(() => expect(save).toHaveBeenCalledWith([{ key: 'SCHEDULE_ENABLED', value: 'false' }]));
+  });
+
+  it('retries saving through handleSaveConfig so post-save scheduler refresh still runs (OR-COR-ae91fe03 / OR-COR-bc2ab843)', async () => {
+    const baseState = buildSystemConfigState();
+    const retry = vi.fn().mockResolvedValue(true);
+    save.mockResolvedValue({ success: true });
+    getSchedulerStatus.mockResolvedValue({
+      enabled: true,
+      running: false,
+      scheduleTimes: ['18:00'],
+      nextRunAt: '2026-06-21T18:00:00+08:00',
+      lastRunAt: null,
+      lastSuccessAt: null,
+      lastError: null,
+    });
+
+    useSystemConfigMock.mockReturnValue(buildSystemConfigState({
+      activeCategory: 'system',
+      hasDirty: true,
+      dirtyCount: 1,
+      saveError: createParsedApiError({
+        title: '保存失败',
+        message: '请求超时，请重试',
+      }),
+      retryAction: 'save',
+      retry,
+      getChangedItems: () => [{ key: 'SCHEDULE_ENABLED', value: 'false' }],
+      itemsByCategory: {
+        ...baseState.itemsByCategory,
+        system: [
+          ...baseState.itemsByCategory.system,
+          {
+            key: 'SCHEDULE_ENABLED',
+            value: 'true',
+            rawValueExists: true,
+            isMasked: false,
+            schema: {
+              key: 'SCHEDULE_ENABLED',
+              category: 'system',
+              dataType: 'boolean',
+              uiControl: 'switch',
+              isSensitive: false,
+              isRequired: false,
+              isEditable: true,
+              options: [],
+              validation: {},
+              displayOrder: 8,
+            },
+          },
+        ],
+      },
+    }));
+
+    renderSettingsPage();
+
+    await waitFor(() => expect(getSchedulerStatus).toHaveBeenCalledTimes(1));
+    const retryButton = await screen.findByRole('button', { name: '重试保存' });
+    fireEvent.click(retryButton);
+
+    await waitFor(() => expect(save).toHaveBeenCalledWith([{ key: 'SCHEDULE_ENABLED', value: 'false' }]));
+    await waitFor(() => expect(getSchedulerStatus).toHaveBeenCalledTimes(2));
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('resets a scheduler-only override and lets navigation proceed', async () => {
+    save.mockResolvedValue({ success: true });
+    getChangedItems.mockReturnValue([]);
+    const configState = buildSystemConfigState();
+    getSchedulerStatus.mockResolvedValue({
+      enabled: true,
+      running: false,
+      scheduleTimes: ['18:00'],
+      nextRunAt: null,
+      lastRunAt: null,
+      lastSuccessAt: null,
+      lastError: null,
+    });
+    useSystemConfigMock.mockReturnValue(buildSystemConfigState({
+      activeCategory: 'system',
+      hasDirty: false,
+      dirtyCount: 0,
+      getChangedItems: () => [],
+      itemsByCategory: {
+        ...configState.itemsByCategory,
+        system: [
+          ...configState.itemsByCategory.system,
+          {
+            key: 'SCHEDULE_ENABLED',
+            value: 'false',
+            rawValueExists: true,
+            isMasked: false,
+            schema: {
+              key: 'SCHEDULE_ENABLED',
+              category: 'system',
+              dataType: 'boolean',
+              uiControl: 'switch',
+              isSensitive: false,
+              isRequired: false,
+              isEditable: true,
+              options: [],
+              validation: {},
+              displayOrder: 8,
+            },
+          },
+          {
+            key: 'SCHEDULE_TIMES',
+            value: '18:00',
+            rawValueExists: true,
+            isMasked: false,
+            schema: {
+              key: 'SCHEDULE_TIMES',
+              category: 'system',
+              dataType: 'string',
+              uiControl: 'text',
+              isSensitive: false,
+              isEditable: true,
+              options: [],
+              validation: {},
+              displayOrder: 11,
+            },
+          },
+        ],
+      },
+    }));
+
+    const { router, rerenderSettingsPage } = renderSettingsPage();
+
+    const saveButton = screen.getByRole('button', { name: /保存配置/ });
+    expect(saveButton).toBeDisabled();
+
+    const enabledCheckbox = await screen.findByTestId('scheduler-enabled-checkbox');
+    await waitFor(() => expect(enabledCheckbox).toBeChecked());
+    fireEvent.click(enabledCheckbox);
+
+    await waitFor(() => expect(enabledCheckbox).not.toBeChecked());
+    await waitFor(() => expect(saveButton).toBeEnabled());
+    await waitFor(() => expect(saveButton).toHaveTextContent('保存配置 (1)'));
+    const schedulerState = useSystemConfigMock.mock.results.at(-1)?.value;
+    useSystemConfigMock.mockReturnValue({ ...schedulerState, activeCategory: 'base' });
+    rerenderSettingsPage();
+    expect(screen.getByTestId('scheduler-enabled-checkbox')).not.toBeVisible();
+    useSystemConfigMock.mockReturnValue(schedulerState);
+    rerenderSettingsPage();
+    expect(screen.getByTestId('scheduler-enabled-checkbox')).not.toBeChecked();
+
+
+    act(() => { void router.navigate('/chat'); });
+    fireEvent.click(await screen.findByRole('button', { name: '取消' }));
+    fireEvent.click(screen.getByRole('button', { name: '重置' }));
+    await waitFor(() => expect(screen.getByTestId('scheduler-enabled-checkbox')).toBeChecked());
+    expect(saveButton).toBeDisabled();
+    act(() => { void router.navigate('/chat'); });
+    await waitFor(() => expect(router.state.location.pathname).toBe('/chat'));
   });
 
   it('can reconcile runtime scheduler state when runtime is disabled but saved value is enabled', async () => {
@@ -2119,7 +2324,7 @@ describe('SettingsPage', () => {
     expect(saveButton).toBeDisabled();
 
     const enabledCheckbox = await screen.findByTestId('scheduler-enabled-checkbox');
-    expect(enabledCheckbox).not.toBeChecked();
+    await waitFor(() => expect(enabledCheckbox).not.toBeChecked());
     fireEvent.click(enabledCheckbox);
 
     await waitFor(() => expect(enabledCheckbox).toBeChecked());
@@ -2349,7 +2554,7 @@ describe('SettingsPage', () => {
           },
           {
             key: 'LLM_MY_PROXY_MODELS',
-            value: 'gpt-5.5',
+            value: 'gpt-6.1-sol',
             rawValueExists: true,
             isMasked: false,
             schema: {
@@ -2767,11 +2972,7 @@ describe('SettingsPage', () => {
     const pendingCheck = hangDesktopUpdateCheck();
     (window as { dsaDesktop?: unknown }).dsaDesktop = createDesktopRuntime();
 
-    const view = render(
-      <MemoryRouter initialEntries={['/settings']}>
-        <DesktopUpdateIndicator />
-      </MemoryRouter>,
-    );
+    const { router } = renderDesktopUpdateEntries(true);
 
     fireEvent.click(await screen.findByRole('button', { name: '桌面端更新' }));
     fireEvent.click(
@@ -2779,14 +2980,7 @@ describe('SettingsPage', () => {
     );
     await waitFor(() => expect(desktopCheckForUpdates).toHaveBeenCalledTimes(1));
 
-    view.rerender(
-      <MemoryRouter initialEntries={['/settings']}>
-        <>
-          <DesktopUpdateIndicator />
-          <SettingsPage />
-        </>
-      </MemoryRouter>,
-    );
+    await act(async () => { await router.navigate('/settings'); });
 
     const settingsCard = await waitFor(() => {
       const card = document.querySelector('#desktop-version-info');
@@ -2802,5 +2996,509 @@ describe('SettingsPage', () => {
       latestVersion: '3.12.0',
       message: '当前桌面端已是最新版本。',
     });
+  });
+  describe('unsaved changes navigation guard (issue #1948 point 4)', () => {
+    let beforeUnloadListeners: Array<(event: BeforeUnloadEvent) => void>;
+
+    beforeEach(() => {
+      // jsdom does not natively dispatch `beforeunload` events on `reload` /
+      // close — we approximate the behaviour by tracking whether the page
+      // attached a listener and what it does when invoked with a synthetic
+      // BeforeUnloadEvent.
+      beforeUnloadListeners = [];
+      vi.spyOn(window, 'addEventListener').mockImplementation((type, listener) => {
+        if (type === 'beforeunload' && typeof listener === 'function') {
+          beforeUnloadListeners.push(listener as (event: BeforeUnloadEvent) => void);
+        }
+        return undefined;
+      });
+      vi.spyOn(window, 'removeEventListener').mockImplementation((type, listener) => {
+        if (type !== 'beforeunload' || typeof listener !== 'function') {
+          return;
+        }
+        const idx = beforeUnloadListeners.indexOf(listener as (event: BeforeUnloadEvent) => void);
+        if (idx >= 0) {
+          beforeUnloadListeners.splice(idx, 1);
+        }
+      });
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('retains real LLM drafts and both guards across category changes', async () => {
+      editorTestMode.real = true;
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'ai_model', hasDirty: false }));
+      const page = renderSettingsPage();
+      fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+      fireEvent.change(await screen.findByLabelText('渠道名称'), { target: { value: 'UNSAVED_NAME' } });
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'base', hasDirty: false }));
+      page.rerenderSettingsPage();
+      await waitFor(() => expect(screen.getByLabelText('渠道名称')).not.toBeVisible());
+      expect(beforeUnloadListeners.length).toBe(1);
+      act(() => { void page.router.navigate('/chat'); });
+      fireEvent.click(await screen.findByRole('button', { name: '取消' }));
+      expect(page.router.state.location.pathname).toBe('/settings');
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'ai_model', hasDirty: false }));
+      page.rerenderSettingsPage();
+      expect(await screen.findByLabelText('渠道名称')).toHaveValue('unsaved_name');
+      expect(screen.getByLabelText('渠道名称')).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: '重置' }));
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(0));
+      fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+      expect(await screen.findByLabelText('渠道名称')).toHaveValue('primary');
+    });
+
+    it('waits for a hidden real LLM save and refresh before allowing reset, import, or departure', async () => {
+      editorTestMode.real = true;
+      const pendingUpdate = createDeferred<{ warnings: string[] }>();
+      const pendingRefresh = createDeferred<void>();
+      updateSystemConfig.mockReturnValueOnce(pendingUpdate.promise);
+      refreshAfterExternalSave.mockReturnValueOnce(pendingRefresh.promise);
+      const configState = buildSystemConfigState({ activeCategory: 'ai_model' });
+      useSystemConfigMock.mockReturnValue(configState);
+      const page = renderSettingsPage();
+
+      fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+      fireEvent.change(await screen.findByLabelText('Base URL'), { target: { value: 'https://draft.example.com/v1' } });
+      fireEvent.click(screen.getByRole('button', { name: '保存 AI 配置' }));
+      await waitFor(() => expect(updateSystemConfig).toHaveBeenCalledTimes(1));
+      expect(screen.getByRole('button', { name: '重置' })).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: '重置' }));
+      expect(resetDraft).not.toHaveBeenCalled();
+
+      useSystemConfigMock.mockReturnValue({ ...configState, activeCategory: 'system' });
+      page.rerenderSettingsPage();
+      expect(screen.getByLabelText('Base URL')).not.toBeVisible();
+      expect(screen.getByLabelText('Base URL')).toHaveValue('https://draft.example.com/v1');
+      expect(screen.getByRole('button', { name: '导入 .env' })).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: '导入 .env' }));
+      expect(screen.queryByText('导入会覆盖当前草稿')).not.toBeInTheDocument();
+      expect(importEnv).not.toHaveBeenCalled();
+
+      act(() => { void page.router.navigate('/chat'); });
+      expect(await screen.findByText('配置正在保存。已发出的保存请求不会被取消，请等待保存完成后再离开。')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '保存中...' })).toBeDisabled();
+      expect(screen.queryByRole('button', { name: '放弃并离开' })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '取消' }));
+      expect(page.router.state.location.pathname).toBe('/settings');
+
+      await act(async () => pendingUpdate.resolve({ warnings: [] }));
+      await waitFor(() => expect(refreshAfterExternalSave).toHaveBeenCalledTimes(1));
+      const savedItems = updateSystemConfig.mock.calls[0][0].items as Array<{ key: string; value: string }>;
+      useSystemConfigMock.mockReturnValue({
+        ...configState,
+        activeCategory: 'system',
+        itemsByCategory: { ...configState.itemsByCategory, ai_model: savedItems },
+      });
+      page.rerenderSettingsPage();
+      await waitFor(() => expect(screen.getByText('当前没有未保存的改动')).not.toBeVisible());
+      expect(screen.getByRole('button', { name: '重置' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: '导入 .env' })).toBeDisabled();
+      expect(beforeUnloadListeners).toHaveLength(1);
+      act(() => { void page.router.navigate('/chat'); });
+      expect(await screen.findByRole('button', { name: '保存中...' })).toBeDisabled();
+
+      await act(async () => pendingRefresh.resolve());
+      expect(await screen.findByText('配置已保存，可以继续离开此页面。')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '重置' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: '导入 .env' })).toBeEnabled();
+      expect(beforeUnloadListeners).toHaveLength(0);
+      expect(screen.queryByText('当前没有未保存的改动')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '确定' }));
+      await waitFor(() => expect(page.router.state.location.pathname).toBe('/chat'));
+      expect(updateSystemConfig).toHaveBeenCalledTimes(1);
+    });
+
+    it('confirms import for a hidden invalid LLM draft and preserves it on Cancel', async () => {
+      editorTestMode.real = true;
+      const configState = buildSystemConfigState({ activeCategory: 'ai_model' });
+      useSystemConfigMock.mockReturnValue(configState);
+      const page = renderSettingsPage();
+      fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+      fireEvent.change(await screen.findByLabelText('渠道名称'), { target: { value: '' } });
+      await waitFor(() => expect(beforeUnloadListeners).toHaveLength(1));
+      expect(screen.getByTestId('generation-backend-status-items')).toBeEmptyDOMElement();
+
+      useSystemConfigMock.mockReturnValue({ ...configState, activeCategory: 'system' });
+      page.rerenderSettingsPage();
+      expect(screen.getByLabelText('渠道名称')).not.toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: '导入 .env' }));
+      expect(await screen.findByText('导入会覆盖当前草稿')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '取消' }));
+      expect(importEnv).not.toHaveBeenCalled();
+      expect(resetDraft).not.toHaveBeenCalled();
+      expect(beforeUnloadListeners).toHaveLength(1);
+
+      useSystemConfigMock.mockReturnValue(configState);
+      page.rerenderSettingsPage();
+      expect(screen.getByLabelText('渠道名称')).toBeVisible();
+      expect(screen.getByLabelText('渠道名称')).toHaveValue('');
+    });
+
+    it.each(['reloaded', 'reload-failed', 'import-failed'] as const)(
+      'handles confirmed import with hidden model and scheduler drafts: %s', async (outcome) => {
+        editorTestMode.real = true;
+        const pendingImport = createDeferred<{ updatedKeys: string[] }>();
+        importEnv.mockReturnValueOnce(pendingImport.promise);
+        getSchedulerStatus.mockResolvedValue({ enabled: true, running: false, scheduleTimes: ['18:00'] });
+        const initial = buildSystemConfigState({ activeCategory: 'ai_model' });
+        const schedulerTemplate = initial.itemsByCategory.system[0];
+        const configState = {
+          ...initial,
+          itemsByCategory: {
+            ...initial.itemsByCategory,
+            system: [...initial.itemsByCategory.system, {
+              ...schedulerTemplate, key: 'SCHEDULE_ENABLED', value: 'false',
+              schema: { ...(schedulerTemplate.schema as Record<string, unknown>), key: 'SCHEDULE_ENABLED' },
+            }],
+          },
+        };
+        useSystemConfigMock.mockReturnValue(configState);
+        const page = renderSettingsPage();
+        fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+        fireEvent.change(await screen.findByLabelText('渠道名称'), { target: { value: '' } });
+        useSystemConfigMock.mockReturnValue({ ...configState, activeCategory: 'system' });
+        page.rerenderSettingsPage();
+        await waitFor(() => expect(screen.getByTestId('scheduler-enabled-checkbox')).toBeChecked());
+        fireEvent.click(screen.getByTestId('scheduler-enabled-checkbox'));
+        await waitFor(() => expect(screen.getByTestId('scheduler-enabled-checkbox')).not.toBeChecked());
+        fireEvent.click(screen.getByRole('button', { name: '导入 .env' }));
+        expect(await screen.findByText('导入会覆盖当前草稿')).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: '继续导入' }));
+        const fileInput = page.container.querySelector('input[type="file"]') as HTMLInputElement;
+        load.mockResolvedValueOnce(outcome !== 'reload-failed');
+        fireEvent.change(fileInput, {
+          target: { files: [new File(['STOCK_LIST=300750\n'], 'backup.env', { type: 'text/plain' })] },
+        });
+        await waitFor(() => expect(importEnv).toHaveBeenCalledTimes(1));
+        expect(resetDraft).not.toHaveBeenCalled();
+        expect(screen.getByLabelText('渠道名称')).toHaveValue('');
+        expect(screen.getByRole('button', { name: '重置' })).toBeDisabled();
+
+        if (outcome === 'import-failed') {
+          await act(async () => pendingImport.reject(new Error('import rejected')));
+          expect(await screen.findByText('import rejected')).toBeInTheDocument();
+          expect(resetDraft).not.toHaveBeenCalled();
+          expect(screen.getByTestId('scheduler-enabled-checkbox')).not.toBeChecked();
+          expect(beforeUnloadListeners).toHaveLength(1);
+        } else {
+          await act(async () => pendingImport.resolve({ updatedKeys: ['STOCK_LIST'] }));
+          await waitFor(() => expect(resetDraft).toHaveBeenCalledTimes(1));
+          await waitFor(() => expect(beforeUnloadListeners).toHaveLength(0));
+          expect(screen.getByTestId('scheduler-enabled-checkbox')).toBeChecked();
+          expect(screen.getByRole('button', { name: /保存配置/ })).toBeDisabled();
+          if (outcome === 'reload-failed') {
+            expect(screen.getByText('配置已导入但刷新失败')).toBeInTheDocument();
+          }
+        }
+        useSystemConfigMock.mockReturnValue(configState);
+        page.rerenderSettingsPage();
+        if (!screen.queryByLabelText('渠道名称')) {
+          fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+        }
+        expect(await screen.findByLabelText('渠道名称')).toHaveValue(outcome === 'import-failed' ? '' : 'primary');
+        if (outcome !== 'import-failed') {
+          act(() => { void page.router.navigate('/chat'); });
+          await waitFor(() => expect(page.router.state.location.pathname).toBe('/chat'));
+        }
+      },
+    );
+
+    it('guards LLM-only edits and clears local editors on the actual Reset button', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'ai_model', hasDirty: false }));
+      const { router } = renderSettingsPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'edit incomplete llm draft' }));
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+      act(() => { void router.navigate('/chat'); });
+      fireEvent.click(await screen.findByRole('button', { name: '取消' }));
+      fireEvent.click(screen.getByRole('button', { name: '重置' }));
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(0));
+      expect(resetDraft).toHaveBeenCalledTimes(1);
+      act(() => { void router.navigate('/chat'); });
+      await waitFor(() => expect(router.state.location.pathname).toBe('/chat'));
+    });
+
+    it('keeps the LLM-only guard after Cancel and releases it when the editor becomes clean', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'ai_model', hasDirty: false }));
+      const { router } = renderSettingsPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'edit incomplete llm draft' }));
+      act(() => { void router.navigate('/chat'); });
+      fireEvent.click(await screen.findByRole('button', { name: '取消' }));
+      expect(beforeUnloadListeners.length).toBe(1);
+      expect(resetDraft).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: 'restore llm draft' }));
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(0));
+      act(() => { void router.navigate('/chat'); });
+      await waitFor(() => expect(router.state.location.pathname).toBe('/chat'));
+    });
+
+    it('discards LLM-only edits and preserves the pending destination', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'ai_model', hasDirty: false }));
+      const { router } = renderSettingsPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'edit incomplete llm draft' }));
+      act(() => { void router.navigate('/chat?draft=1#target'); });
+      fireEvent.click(await screen.findByRole('button', { name: '放弃并离开' }));
+      await waitFor(() => expect(router.state.location.pathname).toBe('/chat'));
+      expect(router.state.location.search).toBe('?draft=1');
+      expect(router.state.location.hash).toBe('#target');
+      expect(resetDraft).toHaveBeenCalledTimes(1);
+      expect(beforeUnloadListeners.length).toBe(0);
+    });
+
+    it('registers a beforeunload listener when there are unsaved drafts', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 2 }));
+
+      renderSettingsPage();
+      // Wait for the initial load effect (which also re-renders with the
+      // mocked system-config state) to settle — the guard effect runs as a
+      // layout commit after the first paint with effectiveHasDirty === true.
+      await waitFor(() => {
+        expect(beforeUnloadListeners.length).toBeGreaterThanOrEqual(1);
+      });
+    });
+
+    it('does not register a beforeunload listener when no drafts are dirty', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: false, dirtyCount: 0 }));
+
+      renderSettingsPage();
+
+      // Give any pending effects (load() promise, async setState) time to settle
+      // before we assert no listener was attached.
+      await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+      expect(beforeUnloadListeners.length).toBe(0);
+    });
+
+    it('guards the navigation by setting returnValue on the synthetic event', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 1 }));
+
+      renderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+
+      const event = new Event('beforeunload') as BeforeUnloadEvent;
+      // jsdom does not implement `returnValue` on Event, so we attach a plain
+      // property to mirror the DOM semantics in tests.
+      Object.defineProperty(event, 'returnValue', {
+        configurable: true,
+        writable: true,
+        value: '',
+      });
+      const handler = beforeUnloadListeners[0]!;
+      const result = handler(event);
+
+      expect(event.returnValue).not.toBe('');
+      // The handler also returns the message so older browsers (Firefox) can
+      // surface it natively.
+      expect(result).toBe(event.returnValue);
+    });
+
+    it('re-attaches a fresh listener when the dirty state flips back and forth', async () => {
+      // Start dirty → listener attached.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 1 }));
+      const { rerenderSettingsPage } = renderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+      const firstHandler = beforeUnloadListeners[0]!;
+
+      // Clear dirty → listener removed on next render.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: false, dirtyCount: 0 }));
+      rerenderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(0));
+
+      // Dirty again → new listener attached, distinct from the original reference.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 1 }));
+      rerenderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+      expect(beforeUnloadListeners[0]).not.toBe(firstHandler);
+    });
+
+    // ───────────────────────────────────────────────────────────────────────
+    // In-app route guards (issue #1948 — ZhuLinsen reviewer contract points
+    // 3–6). `beforeunload` only fires on reload / tab close / external nav;
+    // these tests exercise the `useBlocker`-backed `ConfirmDialog` flow that
+    // covers SPA-internal navigation (sidebar `NavLink`, `navigate()`,
+    // browser back/forward).
+    // ───────────────────────────────────────────────────────────────────────
+
+    it('prompts on in-app navigation away from /settings when dirty, and stays when cancelled', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 1 }));
+
+      const { router } = renderSettingsPage();
+      // Wait for the useBlocker effect to attach (it depends on
+      // effectiveHasDirty, which is derived from the mocked hook return value
+      // after the initial load effect runs).
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+      expect(router.state.location.pathname).toBe('/settings');
+
+      // Trigger an in-app navigation to /chat — the blocker should intercept
+      // and keep us on /settings, surfacing the confirm dialog instead.
+      act(() => {
+        void router.navigate('/chat');
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText('当前页面还有未保存的修改。刷新页面、关闭标签页或离开该页面会丢弃这些本地草稿。要继续吗？')).toBeInTheDocument();
+      });
+      // Blocker cancelled the navigation: still on /settings, and the stub
+      // chat page has NOT mounted.
+      expect(router.state.location.pathname).toBe('/settings');
+      expect(screen.queryByTestId('chat-page-stub')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '取消' }));
+      expect(router.state.location.pathname).toBe('/settings');
+      expect(resetDraft).not.toHaveBeenCalled();
+      expect(screen.queryByRole('button', { name: '放弃并离开' })).not.toBeInTheDocument();
+      act(() => { void router.navigate('/chat'); });
+      expect(await screen.findByRole('button', { name: '放弃并离开' })).toBeInTheDocument();
+    });
+
+    it('discards the draft and proceeds to the target route on confirm', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 1 }));
+      resetDraft.mockClear();
+
+      const { router } = renderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+
+      act(() => {
+        void router.navigate('/chat');
+      });
+
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: '放弃并离开' })).toBeInTheDocument();
+      });
+
+      // Confirm → resetDraft flips dirty to false, then proceed() replays the
+      // pending navigation to /chat.
+      fireEvent.click(screen.getByRole('button', { name: '放弃并离开' }));
+
+      await waitFor(() => {
+        expect(resetDraft).toHaveBeenCalledTimes(1);
+      });
+      await waitFor(() => {
+        expect(router.state.location.pathname).toBe('/chat');
+      });
+      expect(screen.getByTestId('chat-page-stub')).toBeInTheDocument();
+    });
+
+    it('does not prompt on in-app navigation when there are no dirty drafts', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: false, dirtyCount: 0 }));
+
+      const { router } = renderSettingsPage();
+      await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+      expect(beforeUnloadListeners.length).toBe(0);
+
+      act(() => {
+        void router.navigate('/chat');
+      });
+
+      await waitFor(() => {
+        expect(router.state.location.pathname).toBe('/chat');
+      });
+      // No dialog ever shown.
+      expect(screen.queryByText('当前页面还有未保存的修改。刷新页面、关闭标签页或离开该页面会丢弃这些本地草稿。要继续吗？')).not.toBeInTheDocument();
+    });
+
+    it('prompts when the user triggers browser-style back navigation away from /settings', async () => {
+      // Back navigation is approximated with `router.navigate(-1)` from a
+      // history that contains a non-/settings entry — this is the closest
+      // jsdom-equivalent to a real `popstate` for the data router.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 1 }));
+
+      const { router } = renderSettingsPage(['/chat', '/settings']);
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+      expect(router.state.location.pathname).toBe('/settings');
+
+      act(() => {
+        void router.navigate(-1);
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText('当前页面还有未保存的修改。刷新页面、关闭标签页或离开该页面会丢弃这些本地草稿。要继续吗？')).toBeInTheDocument();
+      });
+      // Cancelled: still on /settings, history entry not popped.
+      expect(router.state.location.pathname).toBe('/settings');
+    });
+
+    it('clears the in-app guard once dirty drops to zero (after reset button)', async () => {
+      // Start dirty → both beforeunload listener and useBlocker active.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 2 }));
+      const { router, rerenderSettingsPage } = renderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+
+      // Simulate "Reset" button success — dirty clears, listener should be
+      // torn down and a subsequent in-app navigation should NOT prompt.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: false, dirtyCount: 0 }));
+      rerenderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(0));
+
+      act(() => {
+        void router.navigate('/chat');
+      });
+      await waitFor(() => {
+        expect(router.state.location.pathname).toBe('/chat');
+      });
+      expect(screen.queryByText('当前页面还有未保存的修改。刷新页面、关闭标签页或离开该页面会丢弃这些本地草稿。要继续吗？')).not.toBeInTheDocument();
+    });
+
+    it('clears the in-app guard once dirty drops to zero (after save success)', async () => {
+      // Same shape as the reset-button variant, but the contract point 5 also
+      // explicitly calls out "保存成功后必须立即解除两类 guard". Save success
+      // is the same observable from the hook's perspective: hasDirty flips
+      // false. We model that here by switching the mock return value.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 1 }));
+      const { router, rerenderSettingsPage } = renderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+
+      // Save success — dirty clears.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: false, dirtyCount: 0 }));
+      rerenderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(0));
+
+      act(() => {
+        void router.navigate('/chat');
+      });
+      await waitFor(() => {
+        expect(router.state.location.pathname).toBe('/chat');
+      });
+      expect(screen.queryByText('当前页面还有未保存的修改。刷新页面、关闭标签页或离开该页面会丢弃这些本地草稿。要继续吗？')).not.toBeInTheDocument();
+    });
+  });
+
+  it('calls refreshAfterExternalSave without committed STOCK_LIST key on IntelligentImport conflict', async () => {
+    useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'base' }));
+    refreshAfterExternalSave.mockResolvedValueOnce(undefined);
+    renderSettingsPage();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'merge stock list conflict' }));
+    await waitFor(() => expect(refreshAfterExternalSave).toHaveBeenCalledWith([]));
+  });
+
+  it('formats and renders build time fallback in English when active language is en', async () => {
+    expect(formatWebBuildTime('未提供', 'en')).toBe('Not provided');
+    expect(formatWebBuildTime('未提供', 'zh')).toBe('未提供');
+    expect(formatWebBuildTime('2026-03-29T02:15:30.000Z', 'en')).toBe('2026-03-29T02:15:30.000Z');
+
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+    Object.assign(webBuildInfoMock, {
+      buildTime: '未提供',
+    });
+
+    const router = createMemoryRouter(
+      [
+        {
+          path: '/settings',
+          element: (
+            <UiLanguageProvider>
+              <SettingsPage />
+            </UiLanguageProvider>
+          ),
+        },
+      ],
+      { initialEntries: ['/settings'] },
+    );
+    render(<RouterProvider router={router} />);
+
+    expect(await screen.findByText('Not provided')).toBeInTheDocument();
+    expect(screen.queryByText('未提供')).not.toBeInTheDocument();
   });
 });

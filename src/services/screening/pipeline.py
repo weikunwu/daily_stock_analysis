@@ -5,6 +5,7 @@
 
 import copy
 import logging
+import math
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,7 +37,11 @@ from src.services.screening.normalize import (
 from src.services.screening.post_analysis import normalize_post_analyzers, run_post_analyzers
 from src.services.screening.ranker import rank_candidates_with_metadata
 from src.services.screening.risk import apply_portfolio_overlay, apply_risk_overlay
-from src.services.screening.scorer import compute_screen_scores, factor_score_columns
+from src.services.screening.scorer import (
+    compute_screen_scores,
+    factor_score_columns,
+    normalized_factor_weights,
+)
 from src.services.screening.selection_variant import apply_seeded_selection_variant
 from src.services.screening.snapshot import fetch_snapshot_with_fallback
 from src.services.screening.strategy import load_all_strategies
@@ -215,6 +220,7 @@ def screen(
             source_errors=source_errors,
             strategy_version=strat.version,
             strategy_category=strat.category,
+            effective_factor_weights=normalized_factor_weights(screening),
             post_analyzers=analyzer_names,
             daily_enriched=False,
             risk_enabled=config.risk_enabled,
@@ -306,6 +312,7 @@ def screen(
             market=market,
             strategy_version=strat.version,
             strategy_category=strat.category,
+            effective_factor_weights=normalized_factor_weights(screening),
             snapshot_count=snapshot_count,
             after_filter_count=0,
             run_id=run_id,
@@ -528,6 +535,7 @@ def screen(
         market=market,
         strategy_version=strat.version,
         strategy_category=strat.category,
+        effective_factor_weights=normalized_factor_weights(screening),
         snapshot_count=snapshot_count,
         after_filter_count=after_filter_count,
         picks=picks,
@@ -635,12 +643,23 @@ def _df_to_picks(df: pd.DataFrame) -> list[Pick]:
 def _sort_screened_candidates(df: pd.DataFrame, screening=None) -> pd.DataFrame:
     """Sort scored candidates deterministically with factor-aware tie breakers."""
     factor_order = ["stability", "activity", "momentum", "value"]
+    recognized = factor_score_columns()
     if screening is not None and screening.factor_weights:
+        weighted_factors: list[tuple[str, float]] = []
+        for factor, weight in screening.factor_weights.items():
+            if not isinstance(factor, str) or factor not in recognized:
+                continue
+            try:
+                numeric_weight = float(weight)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(numeric_weight) and numeric_weight > 0:
+                weighted_factors.append((factor, numeric_weight))
         factor_order = [
             factor
             for factor, _weight in sorted(
-                screening.factor_weights.items(),
-                key=lambda item: (-float(item[1]), item[0]),
+                weighted_factors,
+                key=lambda item: (-item[1], item[0]),
             )
         ]
     sort_columns = [

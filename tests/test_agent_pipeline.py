@@ -21,10 +21,6 @@ from unittest.mock import MagicMock, patch, PropertyMock
 from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
-
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 
@@ -121,7 +117,7 @@ class TestAgentConfig(unittest.TestCase):
                     "GEMINI_MODEL": "gemini-2.5-flash",
                     "AGENT_LITELLM_MODEL": "",
                 },
-                ["gemini/gemini-2.5-flash", "gemini/gemini-3-flash-preview"],
+                ["gemini/gemini-2.5-flash", "gemini/gemini-3.5-flash-lite"],
             ),
             (
                 {
@@ -134,10 +130,10 @@ class TestAgentConfig(unittest.TestCase):
             (
                 {
                     "ANTHROPIC_API_KEY": "anthropic-test-key",
-                    "ANTHROPIC_MODEL": "claude-3-5-sonnet-20241022",
+                    "ANTHROPIC_MODEL": "claude-sonnet-4-6",
                     "AGENT_LITELLM_MODEL": "",
                 },
-                ["anthropic/claude-3-5-sonnet-20241022"],
+                ["anthropic/claude-sonnet-4-6"],
             ),
         ]
 
@@ -158,7 +154,7 @@ class TestAgentConfig(unittest.TestCase):
             agent_max_steps="10",
             agent_orchestrator_timeout_s="120",
             litellm_model="openai/gpt-5",
-            agent_litellm_model="anthropic/claude-3-7-sonnet-20250219",
+            agent_litellm_model="anthropic/claude-sonnet-4-6",
             openai_base_url="https://api.openai.com/v1",
         )
         captured: Dict[str, Any] = {}
@@ -191,7 +187,6 @@ class TestAgentConfig(unittest.TestCase):
         skill_manager.get_skill_instructions.return_value = "测试指令"
 
         with patch.dict(sys.modules, {
-            "litellm": MagicMock(),
             "src.agent.llm_adapter": fake_llm_module,
             "src.agent.executor": fake_executor_module,
         }):
@@ -205,7 +200,7 @@ class TestAgentConfig(unittest.TestCase):
         self.assertEqual(provided_config.agent_max_steps, "10")
         self.assertEqual(provided_config.agent_orchestrator_timeout_s, "120")
         self.assertEqual(provided_config.litellm_model, "openai/gpt-5")
-        self.assertEqual(provided_config.agent_litellm_model, "anthropic/claude-3-7-sonnet-20250219")
+        self.assertEqual(provided_config.agent_litellm_model, "anthropic/claude-sonnet-4-6")
         self.assertEqual(provided_config.openai_base_url, "https://api.openai.com/v1")
         fake_executor_cls.assert_called_once()
         kwargs = fake_executor_cls.call_args.kwargs
@@ -220,7 +215,7 @@ class TestAgentConfig(unittest.TestCase):
             agent_max_steps="10",
             agent_orchestrator_timeout_s="120",
             litellm_model="openai/gpt-5",
-            agent_litellm_model="anthropic/claude-3-7-sonnet-20250219",
+            agent_litellm_model="anthropic/claude-sonnet-4-6",
             openai_base_url="https://api.openai.com/v1",
             agent_orchestrator_mode="standard",
         )
@@ -269,7 +264,7 @@ class TestAgentConfig(unittest.TestCase):
         self.assertEqual(provided_config.agent_max_steps, "10")
         self.assertEqual(provided_config.agent_orchestrator_timeout_s, "120")
         self.assertEqual(provided_config.litellm_model, "openai/gpt-5")
-        self.assertEqual(provided_config.agent_litellm_model, "anthropic/claude-3-7-sonnet-20250219")
+        self.assertEqual(provided_config.agent_litellm_model, "anthropic/claude-sonnet-4-6")
         self.assertEqual(provided_config.openai_base_url, "https://api.openai.com/v1")
         fake_orchestrator_cls.assert_called_once()
         kwargs = fake_orchestrator_cls.call_args.kwargs
@@ -284,7 +279,7 @@ class TestAgentConfig(unittest.TestCase):
             agent_max_steps="invalid-steps",
             agent_orchestrator_timeout_s="invalid-timeout",
             litellm_model="openai/gpt-5",
-            agent_litellm_model="anthropic/claude-3-7-sonnet-20250219",
+            agent_litellm_model="anthropic/claude-sonnet-4-6",
             openai_base_url="https://api.openai.com/v1",
         )
         captured: Dict[str, Any] = {}
@@ -330,7 +325,7 @@ class TestAgentConfig(unittest.TestCase):
         adapter_cfg = captured.get("cfg")
         self.assertIs(adapter_cfg, provided_config)
         self.assertEqual(provided_config.litellm_model, "openai/gpt-5")
-        self.assertEqual(provided_config.agent_litellm_model, "anthropic/claude-3-7-sonnet-20250219")
+        self.assertEqual(provided_config.agent_litellm_model, "anthropic/claude-sonnet-4-6")
         self.assertEqual(provided_config.openai_base_url, "https://api.openai.com/v1")
 
         log_output = "\n".join(logs.output)
@@ -378,7 +373,6 @@ class TestAgentFactorySkillBaseline(unittest.TestCase):
         fake_executor_module.AgentExecutor = fake_executor_cls
 
         with patch.dict(sys.modules, {
-            "litellm": MagicMock(),
             "src.agent.llm_adapter": fake_llm_module,
             "src.agent.executor": fake_executor_module,
         }):
@@ -2237,6 +2231,7 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
 
     def test_analyze_with_agent_explains_daily_market_softening_before_risk(self):
         """A partial result produced before risk must retain its Pipeline start signal."""
+        factory = importlib.import_module('src.agent.factory')
         with patch('src.core.pipeline.get_config') as mock_config, \
              patch('src.core.pipeline.get_db'), \
              patch('src.core.pipeline.DataFetcherManager'), \
@@ -2244,7 +2239,7 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
              patch('src.core.pipeline.NotificationService'), \
              patch('src.core.pipeline.SearchService'), \
              patch('src.core.pipeline.stabilize_decision_with_structure'), \
-             patch('src.agent.factory.build_agent_executor') as mock_build_executor:
+             patch.object(factory, 'build_agent_executor') as mock_build_executor:
 
             mock_cfg = MagicMock()
             mock_cfg.max_workers = 2
@@ -2338,6 +2333,7 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
                 ),
             )
 
+            mock_executor.run.assert_called_once()
             self.assertIsNotNone(result)
             explanation = result.dashboard["agent_disagreement_explanation"]
             self.assertEqual(result.decision_type, "hold")
@@ -2652,7 +2648,7 @@ class TestAgentConstructionChain(unittest.TestCase):
         mock_cfg = MagicMock()
         mock_cfg.agent_litellm_model = "gpt-4o-mini"
         mock_cfg.litellm_model = "gemini/gemini-2.5-flash"
-        mock_cfg.litellm_fallback_models = ["openai/gpt-4o-mini", "anthropic/claude-3-5-sonnet-20241022"]
+        mock_cfg.litellm_fallback_models = ["openai/gpt-4o-mini", "anthropic/claude-sonnet-4-6"]
         mock_cfg.llm_model_list = []
         mock_cfg.llm_temperature = 0.7
         mock_cfg.gemini_api_keys = []
@@ -2676,7 +2672,7 @@ class TestAgentConstructionChain(unittest.TestCase):
 
         result = adapter.call_completion(messages=[{"role": "user", "content": "hi"}], tools=[])
 
-        self.assertEqual(calls, ["openai/gpt-4o-mini", "anthropic/claude-3-5-sonnet-20241022"])
+        self.assertEqual(calls, ["openai/gpt-4o-mini", "anthropic/claude-sonnet-4-6"])
         self.assertEqual(result.content, "ok")
 
     @patch("src.agent.llm_adapter.Router")
@@ -2710,7 +2706,7 @@ class TestAgentConstructionChain(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3),
         )
 
-        with patch("src.agent.llm_adapter.litellm.completion", return_value=response) as mock_completion:
+        with patch("src.agent.llm_adapter.dispatch_completion", return_value=response) as mock_completion:
             result = adapter._call_litellm_model(
                 [{"role": "user", "content": "hi"}],
                 [],
@@ -2757,7 +2753,7 @@ class TestAgentConstructionChain(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3),
         )
 
-        with patch("src.agent.llm_adapter.litellm.completion", return_value=response) as mock_completion:
+        with patch("src.agent.llm_adapter.dispatch_completion", return_value=response) as mock_completion:
             result = adapter._call_litellm_model(
                 [{"role": "user", "content": "hi"}],
                 [],
@@ -2807,7 +2803,7 @@ class TestAgentConstructionChain(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3),
         )
 
-        with patch("src.agent.llm_adapter.litellm.completion", return_value=response) as mock_completion:
+        with patch("src.agent.llm_adapter.dispatch_completion", return_value=response) as mock_completion:
             result = adapter._call_litellm_model(
                 [{"role": "user", "content": "hi"}],
                 [],
@@ -2849,7 +2845,7 @@ class TestAgentConstructionChain(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3),
         )
 
-        with patch("src.agent.llm_adapter.litellm.completion", return_value=response) as mock_completion:
+        with patch("src.agent.llm_adapter.dispatch_completion", return_value=response) as mock_completion:
             result = adapter._call_litellm_model(
                 [{"role": "user", "content": "hi"}],
                 [],
@@ -2894,7 +2890,7 @@ class TestAgentConstructionChain(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3),
         )
 
-        with patch("src.agent.llm_adapter.litellm.completion") as mock_completion:
+        with patch("src.agent.llm_adapter.dispatch_completion") as mock_completion:
             mock_completion.side_effect = [
                 RuntimeError("Unsupported parameter: temperature is not supported"),
                 response,
@@ -3021,7 +3017,7 @@ class TestAgentConstructionChain(unittest.TestCase):
                 raise RuntimeError("primary failed")
             return response
 
-        with patch("src.agent.llm_adapter.litellm.completion", side_effect=fake_completion):
+        with patch("src.agent.llm_adapter.dispatch_completion", side_effect=fake_completion):
             result = adapter.call_completion(
                 messages=[{"role": "user", "content": "hi"}],
                 tools=[],
@@ -3040,7 +3036,7 @@ class TestAgentConstructionChain(unittest.TestCase):
         mock_cfg = MagicMock()
         mock_cfg.agent_litellm_model = "gpt-4o-mini"
         mock_cfg.litellm_model = None
-        mock_cfg.litellm_fallback_models = ["anthropic/claude-3-5-sonnet-20241022"]
+        mock_cfg.litellm_fallback_models = ["anthropic/claude-sonnet-4-6"]
         mock_cfg.llm_model_list = []
         mock_cfg.llm_temperature = 0.7
         mock_cfg.gemini_api_keys = []
@@ -3071,7 +3067,7 @@ class TestAgentConstructionChain(unittest.TestCase):
 
         self.assertEqual(result.content, "ok")
         self.assertEqual(timeouts[0], ("openai/gpt-4o-mini", 10.0))
-        self.assertEqual(timeouts[1], ("anthropic/claude-3-5-sonnet-20241022", 3.0))
+        self.assertEqual(timeouts[1], ("anthropic/claude-sonnet-4-6", 3.0))
 
     @patch("src.agent.llm_adapter.Router")
     def test_llm_adapter_rate_limit_backoff_is_bounded_by_remaining_timeout(self, _mock_router):
@@ -3105,17 +3101,18 @@ class TestAgentConstructionChain(unittest.TestCase):
             sleep_calls.append(seconds)
             clock["value"] += seconds
 
+        from src.llm.native_types import NativeRateLimitError
+
         def fake_call(_messages, _tools, model, **kwargs):
             timeouts.append((model, kwargs.get("timeout")))
             if model == "openai/gpt-4o-mini":
                 clock["value"] += 8.0
-                raise FakeRateLimitError("rate limited")
+                raise NativeRateLimitError("rate limited")
             return MagicMock(content="ok")
 
         adapter._call_litellm_model = MagicMock(side_effect=fake_call)
 
-        with patch("src.agent.llm_adapter.litellm.RateLimitError", FakeRateLimitError), \
-             patch("src.agent.llm_adapter.logger.warning"), \
+        with patch("src.agent.llm_adapter.logger.warning"), \
              patch("src.agent.llm_adapter.time.time", side_effect=fake_time), \
              patch("src.agent.llm_adapter.time.sleep", side_effect=fake_sleep) as mock_sleep:
             result = adapter.call_completion(
@@ -3141,7 +3138,7 @@ class TestAgentConstructionChain(unittest.TestCase):
         mock_cfg = MagicMock()
         mock_cfg.agent_litellm_model = "gpt-4o-mini"
         mock_cfg.litellm_model = None
-        mock_cfg.litellm_fallback_models = ["anthropic/claude-3-5-sonnet-20241022"]
+        mock_cfg.litellm_fallback_models = ["anthropic/claude-sonnet-4-6"]
         mock_cfg.llm_model_list = []
         mock_cfg.llm_temperature = 0.7
         mock_cfg.gemini_api_keys = []
@@ -3153,20 +3150,16 @@ class TestAgentConstructionChain(unittest.TestCase):
         from src.agent.llm_adapter import LLMToolAdapter
         adapter = LLMToolAdapter(config=mock_cfg)
 
-        class FakeContextWindowExceededError(Exception):
-            pass
+        from src.llm.native_types import NativeContextWindowExceededError
 
         def fake_call(_messages, _tools, model, **_kwargs):
             if model == "openai/gpt-4o-mini":
-                raise FakeContextWindowExceededError("window exceeded")
+                raise NativeContextWindowExceededError("window exceeded")
             return MagicMock(content="ok")
 
         adapter._call_litellm_model = MagicMock(side_effect=fake_call)
 
-        with patch(
-            "src.agent.llm_adapter.litellm.ContextWindowExceededError",
-            FakeContextWindowExceededError,
-        ), patch("src.agent.llm_adapter.time.sleep") as mock_sleep:
+        with patch("src.agent.llm_adapter.time.sleep") as mock_sleep:
             result = adapter.call_completion(messages=[{"role": "user", "content": "hi"}], tools=[])
 
         self.assertEqual(result.content, "ok")
@@ -3178,7 +3171,7 @@ class TestAgentConstructionChain(unittest.TestCase):
         mock_cfg = MagicMock()
         mock_cfg.agent_litellm_model = "gpt-4o-mini"
         mock_cfg.litellm_model = None
-        mock_cfg.litellm_fallback_models = ["anthropic/claude-3-5-sonnet-20241022"]
+        mock_cfg.litellm_fallback_models = ["anthropic/claude-sonnet-4-6"]
         mock_cfg.llm_model_list = []
         mock_cfg.llm_temperature = 0.7
         mock_cfg.gemini_api_keys = []
@@ -3190,25 +3183,16 @@ class TestAgentConstructionChain(unittest.TestCase):
         from src.agent.llm_adapter import LLMToolAdapter
         adapter = LLMToolAdapter(config=mock_cfg)
 
-        class FakeRateLimitError(Exception):
-            pass
-
-        class FakeContextWindowExceededError(Exception):
-            pass
+        from src.llm.native_types import NativeContextWindowExceededError, NativeRateLimitError
 
         def fake_call(_messages, _tools, model, **_kwargs):
             if model == "openai/gpt-4o-mini":
-                raise FakeRateLimitError("rate limited")
-            raise FakeContextWindowExceededError("window exceeded")
+                raise NativeRateLimitError("rate limited")
+            raise NativeContextWindowExceededError("window exceeded")
 
         adapter._call_litellm_model = MagicMock(side_effect=fake_call)
 
-        with patch("src.agent.llm_adapter.litellm.RateLimitError", FakeRateLimitError), \
-             patch(
-                 "src.agent.llm_adapter.litellm.ContextWindowExceededError",
-                 FakeContextWindowExceededError,
-             ), \
-             patch("src.agent.llm_adapter.time.sleep") as mock_sleep:
+        with patch("src.agent.llm_adapter.time.sleep") as mock_sleep:
             result = adapter.call_completion(messages=[{"role": "user", "content": "hi"}], tools=[])
 
         self.assertEqual(result.provider, "error")

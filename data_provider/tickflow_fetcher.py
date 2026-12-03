@@ -233,7 +233,11 @@ class TickFlowFetcher(BaseFetcher):
 
         normalized = normalized.dropna(subset=["date", "close", "volume"])
         normalized = normalized.sort_values("date", ascending=True).reset_index(drop=True)
-        return normalized[["code", *STANDARD_COLUMNS]]
+        result = normalized[["code", *STANDARD_COLUMNS]]
+        result.attrs["price_adjustment"] = (
+            "unadjusted" if self.kline_adjust == "none" else self.kline_adjust
+        )
+        return result
 
     @staticmethod
     def _safe_float(value: Any) -> Optional[float]:
@@ -1059,7 +1063,9 @@ class TickFlowFetcher(BaseFetcher):
 
         return results or None
 
-    def get_market_stats(self, market: str = "cn") -> Optional[Dict[str, Any]]:
+    def get_market_stats(
+        self, *, market: str = "cn", allow_cache: bool = True
+    ) -> Optional[Dict[str, Any]]:
         """Calculate market breadth from TickFlow universe quotes.
 
         market="cn"（默认）：A 股涨跌家数统计（含涨跌停统计，行为与旧版一致）。
@@ -1136,7 +1142,7 @@ class TickFlowFetcher(BaseFetcher):
             return None
 
         logger.info(
-            "[TickFlowFetcher] US market stats: up=%s down=%s flat=%s amount=%.1f(十亿USD)",
+            "[TickFlowFetcher] US market stats: up=%s down=%s flat=%s amount=%.1f(billion USD)",
             stats["up_count"],
             stats["down_count"],
             stats["flat_count"],
