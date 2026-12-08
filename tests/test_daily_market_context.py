@@ -1129,6 +1129,9 @@ def test_yellow_market_light_status_marks_context_conservative() -> None:
         region="us",
         trade_date=date(2026, 6, 6),
         payload={
+            "date": "2026-06-06",
+            "market_phase": "postmarket",
+            "session_data_verified": True,
             "summary": "Major indices closed mixed.",
             "market_light": {
                 "status": "yellow",
