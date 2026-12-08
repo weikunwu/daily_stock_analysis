@@ -27,7 +27,12 @@ from src.report_language import normalize_report_language
 from src.search_service import SearchService
 from src.core.market_profile import get_profile, MarketProfile
 from src.core.market_strategy import get_market_strategy_blueprint
-from src.core.trading_calendar import get_market_now
+from src.core.trading_calendar import (
+    MarketPhase,
+    MarketPhaseContext,
+    build_market_phase_context,
+    get_market_now,
+)
 from src.llm.backend_registry import (
     LOCAL_CLI_GENERATION_BACKEND_IDS,
     LITELLM_BACKEND_ID,
@@ -705,27 +710,26 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             }
         return mapping[mood_key]
 
-    def get_market_overview(self) -> MarketOverview:
+    def get_market_overview(self, *, us_session_date: Optional[str] = None) -> MarketOverview:
         """
         获取市场概览数据
         
         Returns:
             MarketOverview: 市场概览数据对象
         """
-        now = get_market_now(self.region) if self.region in {"tw", "au"} else datetime.now()
-        today = now.strftime('%Y-%m-%d')
-        overview = MarketOverview(date=today)
+        now = get_market_now(self.region) if self.region in {"us", "tw", "au"} else datetime.now()
+        overview = MarketOverview(date=us_session_date or now.strftime("%Y-%m-%d"))
         
         # 1. 获取主要指数行情（按 region 切换 A 股/美股）
-        overview.indices = self._get_main_indices()
+        overview.indices = self._get_main_indices(session_date=us_session_date)
 
         # 2. 获取涨跌统计（A 股 / 美股宽度，按 profile.has_market_stats 开关）
         if self.profile.has_market_stats:
-            self._get_market_statistics(overview)
+            self._get_market_statistics(overview, session_date=us_session_date)
 
         # 3. 获取板块涨跌榜（A 股行业+概念；美股为 GICS 行业 ETF 代理口径）
         if self.profile.has_sector_rankings:
-            self._get_sector_rankings(overview)
+            self._get_sector_rankings(overview, session_date=us_session_date)
             self._get_concept_rankings(overview)
         
         # 4. 获取北向资金（可选）
@@ -734,7 +738,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         return overview
 
     
-    def _get_main_indices(self) -> List[MarketIndex]:
+    def _get_main_indices(self, *, session_date: Optional[str] = None) -> List[MarketIndex]:
         """获取主要指数实时行情"""
         indices = []
 
@@ -746,6 +750,8 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
 
             if data_list:
                 for item in data_list:
+                    if session_date is not None and item.get("session_date") != session_date:
+                        continue
                     index = MarketIndex(
                         code=item['code'],
                         name=item['name'],
@@ -776,7 +782,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
 
         return indices
 
-    def _get_market_statistics(self, overview: MarketOverview):
+    def _get_market_statistics(self, overview: MarketOverview, *, session_date: Optional[str] = None):
         """获取市场涨跌统计"""
         try:
             logger.info("[Market] %s action=get_market_stats status=start", self._log_context())
@@ -786,7 +792,8 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 market=self.region,
             )
 
-            if stats:
+            # An undated quote aggregate is not evidence for a specific US close.
+            if stats and (session_date is None or stats.get("session_date") == session_date):
                 overview.up_count = stats.get('up_count', 0)
                 overview.down_count = stats.get('down_count', 0)
                 overview.flat_count = stats.get('flat_count', 0)
@@ -811,7 +818,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         except Exception as e:
             logger.error("[Market] %s action=get_market_stats status=failed error=%s", self._log_context(), e)
 
-    def _get_sector_rankings(self, overview: MarketOverview):
+    def _get_sector_rankings(self, overview: MarketOverview, *, session_date: Optional[str] = None):
         """获取板块涨跌榜"""
         try:
             logger.info("[Market] %s action=get_sector_rankings status=start", self._log_context())
@@ -819,6 +826,10 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             top_sectors, bottom_sectors = self.data_manager.get_sector_rankings(
                 5, market=self.region
             )
+
+            if session_date is not None:
+                top_sectors = [row for row in top_sectors if row.get("session_date") == session_date]
+                bottom_sectors = [row for row in bottom_sectors if row.get("session_date") == session_date]
 
             if top_sectors or bottom_sectors:
                 overview.top_sectors = top_sectors
@@ -2529,6 +2540,17 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
                 else "2-3句话概括指数表现、新闻线索和整体风险状态，不要补写未提供的市场宽度或资金流数据"
             )
 
+        if self.region == "us":
+            if review_language == "en":
+                data_boundary_requirement += (
+                    f"- The US regular-session data is for {overview.date} (New York). "
+                    "Use that date explicitly. Do not infer index moves or closing levels from news.\n"
+                )
+            else:
+                data_boundary_requirement += (
+                    f"- 美股常规交易数据所属日期为纽约时间 {overview.date}。"
+                    "请明确写出日期，不要根据新闻推断指数涨跌或收盘点位。\n"
+                )
         output_template_sections = self._build_output_template_sections(review_language)
         zh_market_scope_name = self._get_market_scope_name("zh")
         zh_report_title = f"{overview.date} 大盘复盘"
@@ -2807,12 +2829,64 @@ Market conditions can change quickly. The data above is for reference only and d
 *复盘时间: {datetime.now().strftime('%H:%M')}*
 """
     
+    def _us_session_status(self, clock: MarketPhaseContext) -> MarketLightReviewResult:
+        """Report the phase without turning unverified quotes into a close recap."""
+        date = clock.session_date.isoformat()
+        completed = clock.effective_daily_bar_date.isoformat()
+        language = self._get_output_language()
+        phase = clock.phase
+        if language == "zh":
+            label = "美股盘前" if phase == MarketPhase.PREMARKET else "美股时段状态"
+            reason = "常规交易尚未开盘。" if phase == MarketPhase.PREMARKET else "没有可核实的本期收盘行情。"
+            note = "" if phase == MarketPhase.UNKNOWN else f"最近完成的常规交易日：{completed}。"
+        elif language == "ko":
+            label = "미국 증시 개장 전" if phase == MarketPhase.PREMARKET else "미국 증시 거래 상태"
+            reason = "정규장이 아직 열리지 않았습니다." if phase == MarketPhase.PREMARKET else "확인된 종가 데이터가 없습니다."
+            note = "" if phase == MarketPhase.UNKNOWN else f"가장 최근 종료된 정규장: {completed}."
+        else:
+            label = "US market pre-open" if phase == MarketPhase.PREMARKET else "US market session status"
+            reason = (
+                "The regular session has not opened."
+                if phase == MarketPhase.PREMARKET else "No verified closing data is available for this recap."
+            )
+            note = "" if phase == MarketPhase.UNKNOWN else f"Latest completed regular session: {completed}."
+        title = f"{date} {label} (ET)"
+        report = f"## {title}\n\n{reason}" + (f"\n\n{note}" if note else "")
+        return MarketLightReviewResult(
+            overview=MarketOverview(date=date),
+            report=report,
+            market_light_snapshot=None,
+            structured_payload={
+                "version": 1,
+                "kind": "market_review",
+                "region": "us",
+                "language": language,
+                "title": title,
+                "date": date,
+                "market_phase": phase.value,
+                "session_data_verified": False,
+                "markdown_report": report,
+            },
+        )
+
     def _run_daily_review_parts(self) -> MarketLightReviewResult:
         """Run market review once and keep report/snapshot on the same overview."""
         logger.info("========== Starting Market Review Analysis ==========")
 
         # 1. 获取市场概览
-        overview = self.get_market_overview()
+        us_clock = build_market_phase_context(market="us") if self.region == "us" else None
+        if us_clock is not None:
+            if us_clock.phase != MarketPhase.POSTMARKET or (
+                us_clock.effective_daily_bar_date != us_clock.session_date
+            ):
+                return self._us_session_status(us_clock)
+            overview = self.get_market_overview(
+                us_session_date=us_clock.effective_daily_bar_date.isoformat(),
+            )
+            if not overview.indices:
+                return self._us_session_status(us_clock)
+        else:
+            overview = self.get_market_overview()
 
         # 2. 搜索市场新闻
         news = self.search_market_news()
@@ -2831,6 +2905,11 @@ Market conditions can change quickly. The data above is for reference only and d
                 self._log_context(),
             )
             report = self._with_tw_index_coverage(self._generate_template_review(overview, news), overview)
+        if us_clock is not None:
+            suffix = {"zh": "美股收盘复盘", "en": "US regular-session close", "ko": "미국 증시 정규장 마감"}
+            title = f"## {overview.date} {suffix[self._get_output_language()]} (ET)"
+            # Keep the date outside model control in both Markdown and structured output.
+            report = title + "\n\n" + re.sub(r"^\s*#{1,6}[^\n]*\n*", "", report, count=1)
         snapshot = self.build_market_light_snapshot(overview) if self._supports_market_light() else None
         structured_payload = self.build_market_review_payload(
             overview,
@@ -2839,6 +2918,11 @@ Market conditions can change quickly. The data above is for reference only and d
             snapshot,
             llm_structured=llm_structured,
         )
+        if us_clock is not None:
+            structured_payload.update(
+                market_phase=us_clock.phase.value,
+                session_data_verified=True,
+            )
 
         logger.info("========== Market Review Analysis Complete ==========")
 

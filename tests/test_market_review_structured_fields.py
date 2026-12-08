@@ -10,6 +10,7 @@
 
 import json
 import sqlite3
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +18,7 @@ import pytest
 
 from src.core.market_profile import CN_PROFILE, JP_PROFILE, US_PROFILE
 from src.core.market_strategy import get_market_strategy_blueprint
+from src.core.trading_calendar import build_market_phase_context
 from src.core.market_review import _render_market_review_payload_markdown
 from src.market_analyzer import MarketAnalyzer, MarketIndex, MarketOverview
 from src.storage import DatabaseManager
@@ -435,8 +437,12 @@ class TestPayloadStructuredFields:
             indices=[MarketIndex(code="SPX", name="S&P 500", current=5200.0, change_pct=0.6)],
         )
         ma.get_market_overview = MagicMock(return_value=overview)
+        clock = build_market_phase_context(
+            market="us", current_time=datetime(2026, 6, 5, 21, tzinfo=timezone.utc),
+        )
 
-        result = ma._run_daily_review_parts()
+        with patch("src.market_analyzer.build_market_phase_context", return_value=clock):
+            result = ma._run_daily_review_parts()
         payload = result.structured_payload
 
         assert "breadth" not in payload
@@ -471,8 +477,12 @@ class TestPayloadStructuredFields:
             indices=[MarketIndex(code="SPX", name="S&P 500", current=5200.0, change_pct=0.6)],
         )
         ma.get_market_overview = MagicMock(return_value=overview)
+        clock = build_market_phase_context(
+            market="us", current_time=datetime(2026, 6, 5, 21, tzinfo=timezone.utc),
+        )
 
-        result = ma._run_daily_review_parts()
+        with patch("src.market_analyzer.build_market_phase_context", return_value=clock):
+            result = ma._run_daily_review_parts()
 
         assert result.report.strip(), "附录剥离后正文为空，整份复盘被丢弃"
         assert result.structured_payload["summary"]["market_status"] == "appendix-only", result.structured_payload.get("summary")

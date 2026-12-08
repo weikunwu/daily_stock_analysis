@@ -611,6 +611,13 @@ class DailyMarketContextService:
     ) -> Optional[DailyMarketContext]:
         normalized_region = _normalize_region(region)
         scoped_payload = _payload_for_region(payload, normalized_region)
+        if normalized_region == "us" and (
+            scoped_payload.get("market_phase") != "postmarket"
+            or scoped_payload.get("session_data_verified") is not True
+            or _payload_trade_date(payload, normalized_region) != trade_date
+        ):
+            # Query-ID matches and legacy history must not override US session provenance.
+            return None
         summary = _extract_summary(scoped_payload, fallback_summary)
         if not summary:
             return None

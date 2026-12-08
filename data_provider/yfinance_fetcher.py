@@ -387,6 +387,7 @@ class YfinanceFetcher(BaseFetcher):
         return {
             'code': return_code,
             'name': name,
+            'session_date': hist.index[-1].date().isoformat(),
             'current': price,
             'change': change,
             'change_pct': change_pct,
@@ -494,6 +495,7 @@ class YfinanceFetcher(BaseFetcher):
             return None
 
         changes: Dict[str, float] = {}
+        session_dates: Dict[str, str] = {}
         for ticker, _name in US_GICS_SECTOR_ETFS:
             series = None
             try:
@@ -515,6 +517,7 @@ class YfinanceFetcher(BaseFetcher):
             if prev_close <= 0:
                 continue
             changes[ticker] = (last_close - prev_close) / prev_close * 100.0
+            session_dates[ticker] = series.index[-1].date().isoformat()
 
         if not changes:
             logger.warning("[Yfinance] US sector ETF has no valid change data")
@@ -523,11 +526,13 @@ class YfinanceFetcher(BaseFetcher):
         top = sorted(changes.items(), key=lambda kv: kv[1], reverse=True)[:limit]
         bottom = sorted(changes.items(), key=lambda kv: kv[1])[:limit]
         top_rows = [
-            {"name": name_by_symbol[t], "ticker": t, "change_pct": round(pct, 2)}
+            {"name": name_by_symbol[t], "ticker": t, "change_pct": round(pct, 2),
+             "session_date": session_dates[t]}
             for t, pct in top
         ]
         bottom_rows = [
-            {"name": name_by_symbol[t], "ticker": t, "change_pct": round(pct, 2)}
+            {"name": name_by_symbol[t], "ticker": t, "change_pct": round(pct, 2),
+             "session_date": session_dates[t]}
             for t, pct in bottom
         ]
         logger.info(f"[Yfinance] US sector rankings fetched: top={[r['name'] for r in top_rows]}")
